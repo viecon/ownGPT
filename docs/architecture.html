@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en" translate="no">
+<head>
+<meta charset="UTF-8">
+<title>ownGPT v2 — Architecture Diagram</title>
+<meta name="google" content="notranslate">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "Segoe UI", system-ui, sans-serif; background: #0d1117; color: #e6edf3; display: flex; justify-content: center; align-items: center; min-height: 100vh; padding: 40px; }
+  .diagram { max-width: 1000px; width: 100%; }
+  h1 { text-align: center; font-size: 28px; margin-bottom: 8px; color: #58a6ff; }
+  .subtitle { text-align: center; color: #8b949e; font-size: 14px; margin-bottom: 32px; }
+
+  .layers { display: flex; gap: 24px; justify-content: center; align-items: flex-start; flex-wrap: wrap; }
+
+  .layer { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 20px; flex: 1; min-width: 280px; }
+  .layer-title { font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px; color: #8b949e; margin-bottom: 12px; }
+
+  .box { background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 12px; margin-bottom: 8px; }
+  .box:last-child { margin-bottom: 0; }
+  .box-title { font-weight: 600; font-size: 14px; color: #58a6ff; margin-bottom: 4px; }
+  .box-desc { font-size: 12px; color: #8b949e; line-height: 1.4; }
+  .box-tag { display: inline-block; background: #1f2937; color: #7ee787; font-size: 10px; padding: 2px 6px; border-radius: 4px; margin-top: 4px; margin-right: 4px; }
+  .box-tag.warn { color: #f0883e; background: #2d1b00; }
+
+  .flow { text-align: center; margin: 24px 0; }
+  .flow-label { display: inline-block; background: #1f2937; color: #d2a8ff; padding: 6px 16px; border-radius: 20px; font-size: 12px; margin: 4px; }
+  .arrow { color: #484f58; font-size: 20px; margin: 0 8px; }
+
+  .tool-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .tool-item { background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; font-size: 11px; }
+  .tool-name { color: #7ee787; font-weight: 600; }
+  .tool-desc { color: #8b949e; }
+
+  .data-flow { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 20px; margin-top: 24px; }
+  .data-flow h3 { color: #58a6ff; font-size: 14px; margin-bottom: 12px; }
+  .step { display: flex; align-items: center; margin-bottom: 6px; }
+  .step-num { background: #58a6ff; color: #0d1117; width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; margin-right: 10px; flex-shrink: 0; }
+  .step-text { font-size: 12px; color: #c9d1d9; }
+  .step-text b { color: #7ee787; }
+</style>
+</head>
+<body>
+
+<div class="diagram">
+  <h1>ownGPT v2 Architecture</h1>
+  <p class="subtitle">Self-hosted AI chatbot with real tool execution, multimodal input, auto routing, and long-term memory</p>
+
+  <div class="layers">
+    <!-- Frontend -->
+    <div class="layer">
+      <div class="layer-title">Frontend — Browser</div>
+      <div class="box">
+        <div class="box-title">Svelte 5 + Vite</div>
+        <div class="box-desc">Chat UI with streaming, markdown rendering, syntax highlighting</div>
+        <span class="box-tag">App.svelte</span>
+        <span class="box-tag">app.css</span>
+      </div>
+      <div class="box">
+        <div class="box-title">Tool Call Cards</div>
+        <div class="box-desc">Collapsible &lt;details&gt; showing tool name, args, and result</div>
+      </div>
+      <div class="box">
+        <div class="box-title">Image Upload</div>
+        <div class="box-desc">File → base64 → inline_data (Gemini) or image source (Claude)</div>
+      </div>
+      <div class="box">
+        <div class="box-title">Memory (IndexedDB)</div>
+        <div class="box-desc">Session summaries stored locally. 5 most recent injected into system prompt (500 token cap)</div>
+        <span class="box-tag">lib/memory.js</span>
+      </div>
+      <div class="box">
+        <div class="box-title">Routing Badge</div>
+        <div class="box-desc">Shows which model handled each response and why</div>
+      </div>
+    </div>
+
+    <!-- Backend -->
+    <div class="layer">
+      <div class="layer-title">Backend — Bun Server (:3131)</div>
+      <div class="box">
+        <div class="box-title">Gateway (index.ts)</div>
+        <div class="box-desc">Multi-provider proxy (Claude + Gemini). Intercepts tool calls, executes locally. Auto-converts message formats between providers. Max 3 tool turns.</div>
+        <span class="box-tag">POST /api/chat</span>
+        <span class="box-tag">CORS</span>
+      </div>
+      <div class="box">
+        <div class="box-title">Auto Router (router.ts)</div>
+        <div class="box-desc">Gemini mode: Flash Lite classifies query → auto-picks model. Claude mode: user selects model. LRU cache (20 entries).</div>
+      </div>
+      <div class="box">
+        <div class="box-title">Registered Tools</div>
+        <div class="tool-grid">
+          <div class="tool-item"><span class="tool-name">read_file</span><br><span class="tool-desc">Sandboxed read</span></div>
+          <div class="tool-item"><span class="tool-name">write_file</span><br><span class="tool-desc">Sandboxed write</span></div>
+          <div class="tool-item"><span class="tool-name">get_assignments</span><br><span class="tool-desc">E3 CLI subprocess</span></div>
+          <div class="tool-item"><span class="tool-name">search_web</span><br><span class="tool-desc">Brave Search API</span></div>
+          <div class="tool-item"><span class="tool-name">calculate</span><br><span class="tool-desc">Math eval</span></div>
+          <div class="tool-item"><span class="tool-name">get_current_time</span><br><span class="tool-desc">Date/time</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- External -->
+    <div class="layer" style="flex: 0.7;">
+      <div class="layer-title">External Services</div>
+      <div class="box">
+        <div class="box-title">Claude API (Anthropic)</div>
+        <div class="box-desc">Native Messages API. Chat, Vision, Tool Use.</div>
+        <span class="box-tag">Sonnet 4.6</span>
+        <span class="box-tag">Haiku 4.5</span>
+        <span class="box-tag">Opus 4.6</span>
+      </div>
+      <div class="box">
+        <div class="box-title">Gemini API (Google)</div>
+        <div class="box-desc">OpenAI-compatible endpoint. Chat, Vision, Function Calling. Auto-routing.</div>
+        <span class="box-tag">2.5 Flash</span>
+        <span class="box-tag">2.5 Flash Lite</span>
+      </div>
+      <div class="box">
+        <div class="box-title">Brave Search</div>
+        <div class="box-desc">Free tier, 2000 queries/month</div>
+        <span class="box-tag warn">needs API key</span>
+      </div>
+      <div class="box">
+        <div class="box-title">NYCU E3</div>
+        <div class="box-desc">Assignment data via CLI subprocess with --json flag</div>
+        <span class="box-tag">local auth</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Data Flow -->
+  <div class="data-flow">
+    <h3>Tool Execution Loop</h3>
+    <div class="step"><div class="step-num">1</div><div class="step-text">Frontend sends user message + image (if any) + <b>provider</b> to <b>POST /api/chat</b></div></div>
+    <div class="step"><div class="step-num">2</div><div class="step-text">Gemini: Router classifies → auto-picks model. Claude: uses user-selected model.</div></div>
+    <div class="step"><div class="step-num">3</div><div class="step-text">Gateway converts message format and forwards to <b>Claude or Gemini</b> with tool definitions</div></div>
+    <div class="step"><div class="step-num">4</div><div class="step-text">If LLM returns <b>tool_use / function_call</b>: execute tool locally, append result, re-send (up to 3 turns)</div></div>
+    <div class="step"><div class="step-num">5</div><div class="step-text">Final response returned to frontend with <b>tool_calls[]</b> + <b>route{}</b> metadata</div></div>
+    <div class="step"><div class="step-num">6</div><div class="step-text">Frontend renders: content + tool call cards + routing badge + LaTeX</div></div>
+  </div>
+</div>
+
+</body>
+</html>

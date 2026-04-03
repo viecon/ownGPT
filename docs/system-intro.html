@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<title>ownGPT v2 — System Introduction</title>
+<style>
+  @page { size: A4; margin: 20mm; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "Noto Sans TC", "Segoe UI", sans-serif; font-size: 11pt; line-height: 1.5; color: #1a1a2e; max-width: 210mm; margin: 0 auto; padding: 20mm; }
+  h1 { font-size: 20pt; margin-bottom: 4px; color: #16213e; }
+  .subtitle { font-size: 10pt; color: #666; margin-bottom: 16px; }
+  h2 { font-size: 12pt; color: #0f3460; margin-top: 14px; margin-bottom: 6px; border-bottom: 1px solid #e0e0e0; padding-bottom: 2px; }
+  p, li { font-size: 10pt; margin-bottom: 4px; }
+  ul { padding-left: 18px; }
+  .arch-diagram { background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 6px; padding: 10px; font-family: "Cascadia Code", "Consolas", monospace; font-size: 8.5pt; line-height: 1.35; white-space: pre; overflow: hidden; margin: 8px 0; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .feature-card { background: #f0f4ff; border-radius: 6px; padding: 8px 10px; }
+  .feature-card h3 { font-size: 10pt; color: #0f3460; margin-bottom: 2px; }
+  .feature-card p { font-size: 9pt; color: #444; margin: 0; }
+  .tech-stack { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+  .tech-tag { background: #e8eaf6; color: #283593; padding: 2px 8px; border-radius: 10px; font-size: 8.5pt; }
+  .footer { margin-top: 12px; font-size: 8pt; color: #999; text-align: center; border-top: 1px solid #eee; padding-top: 6px; }
+</style>
+</head>
+<body>
+
+<h1>ownGPT v2 — My Very Powerful Chatbot</h1>
+<p class="subtitle">Introduction to Generative AI: From Theory to Application — HW2 | NYCU 2026</p>
+
+<h2>Overview</h2>
+<p>ownGPT is an open-source, self-hosted AI chatbot with real tool execution capabilities. Unlike conventional chat interfaces that only generate text, ownGPT can <b>read/write files</b>, <b>query NYCU E3 assignments</b>, <b>search the web</b>, and <b>analyze images</b> — all through a lightweight Bun gateway server that supports both <b>Claude (Anthropic)</b> and <b>Gemini (Google)</b> as providers, with automatic message format conversion and tool call interception.</p>
+
+<h2>Architecture</h2>
+<div class="arch-diagram">
+ Browser (Svelte 5 + Vite)              Bun Server (:3131)
+ ┌───────────────────────┐            ┌─────────────────────────┐
+ │  App.svelte           │   POST     │  index.ts               │
+ │  ├─ Chat UI           │ ────────>  │  ├─ CORS middleware      │
+ │  ├─ Tool Call Cards   │  /api/chat │  ├─ Tool registry        │
+ │  ├─ Image Upload      │            │  ├─ Tool execution loop  │
+ │  ├─ Routing Badge     │   JSON     │  │   (max 3 turns)       │
+ │  └─ Memory Panel      │ <────────  │  └─ router.ts            │
+ │                       │            │     ├─ Query classifier   │
+ │  lib/memory.js        │            │     └─ Provider switch    │
+ │  └─ IndexedDB         │            └──────────┬──────────────┘
+ └───────────────────────┘                       │
+                              ┌──────────────────┼──────────────┐
+                    Claude API    Gemini API    E3 CLI    Brave API
+                    (Anthropic)   (Google)      (sub-     (web
+                    + Gemini      vision +      process   search)
+                    dual provider fn calling    --json)
+</div>
+
+<h2>Key Features (HW2 Requirements)</h2>
+<div class="two-col">
+  <div class="feature-card">
+    <h3>1. Tool Use / MCP</h3>
+    <p>6 tools: read_file, write_file, get_assignments (E3), search_web, calculate, get_current_time. Gemini decides which tool to call; the Bun server executes it locally and feeds the result back.</p>
+  </div>
+  <div class="feature-card">
+    <h3>2. Multimodal (Image)</h3>
+    <p>Upload images via the chat input. Sent to Gemini Vision as inline_data (base64 + mime_type). The AI describes and answers questions about the image.</p>
+  </div>
+  <div class="feature-card">
+    <h3>3. Long-term Memory</h3>
+    <p>On session end, the conversation is summarized by Gemini and stored in IndexedDB. Future sessions inject the 5 most recent memories (capped at 500 tokens) into the system prompt.</p>
+  </div>
+  <div class="feature-card">
+    <h3>4. Auto Routing</h3>
+    <p>A Gemini Flash Lite classifier analyzes each query and routes to the best model: Flash Lite (simple), Flash (complex/vision), or GPT-4o-mini via GitHub Models (code). Cached by query hash.</p>
+  </div>
+</div>
+
+<h2>Additional Features</h2>
+<ul>
+  <li><b>E3 Integration:</b> Queries real NYCU E3 assignment data via CLI subprocess — unique to this project</li>
+  <li><b>Sandbox Security:</b> File I/O is restricted to <code>~/ownGPT-workspace/</code> to prevent path traversal</li>
+  <li><b>Tool Call UI:</b> Collapsible cards show each tool invocation with arguments and results</li>
+  <li><b>Routing Transparency:</b> Every response shows which model was selected and why</li>
+</ul>
+
+<h2>Tech Stack</h2>
+<div class="tech-stack">
+  <span class="tech-tag">Svelte 5</span>
+  <span class="tech-tag">Vite</span>
+  <span class="tech-tag">Bun</span>
+  <span class="tech-tag">TypeScript</span>
+  <span class="tech-tag">Gemini API (OpenAI-compatible)</span>
+  <span class="tech-tag">IndexedDB</span>
+  <span class="tech-tag">Brave Search API</span>
+  <span class="tech-tag">NYCU E3 API</span>
+</div>
+
+<h2>How to Run</h2>
+<p><code>cd server && bun run index.ts</code> — starts the gateway on port 3131<br>
+<code>bun run dev</code> — starts the frontend on port 5173</p>
+
+<div class="footer">
+  ownGPT v2 — GitHub: https://github.com/viecon/ownGPT | Open source, self-hosted, bring your own API keys
+</div>
+
+</body>
+</html>

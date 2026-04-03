@@ -12,6 +12,9 @@
     import python from "highlight.js/lib/languages/python";
     import svelte from "highlight.js/lib/languages/xml";
     import typescript from "highlight.js/lib/languages/typescript";
+    import { saveMemory, getAllMemories, deleteMemory, buildMemorySystemPrompt, buildSummarizationPrompt } from "./lib/memory.js";
+    import katex from "katex";
+    import "katex/dist/katex.min.css";
 
     const SETTINGS_KEY = "own-chatgpt-settings";
     const SESSIONS_KEY = "own-chatgpt-sessions";
@@ -37,7 +40,18 @@
         },
     ];
     const GEMINI_MODEL_IDS = GEMINI_MODELS.map((modelOption) => modelOption.id);
+    const CLAUDE_MODELS = [
+        { label: "Claude Sonnet 4.6", id: "claude-sonnet-4-6" },
+        { label: "Claude Haiku 4.5", id: "claude-haiku-4-5" },
+        { label: "Claude Opus 4.6", id: "claude-opus-4-6" },
+    ];
+    const CLAUDE_MODEL_IDS = CLAUDE_MODELS.map((m) => m.id);
+    const PROVIDERS = [
+        { label: "Gemini", id: "gemini", hint: "AIza..." },
+        { label: "Claude", id: "claude", hint: "sk-ant-..." },
+    ];
     const REASONING_OPTIONS = ["default", "none", "low", "medium", "high"];
+    const GATEWAY_URL = "http://localhost:3131";
 
     hljs.registerLanguage("bash", bash);
     hljs.registerLanguage("sh", bash);
@@ -93,6 +107,7 @@
     let persistTimer = null;
     let currentAbortController = null;
 
+    let provider = "gemini";
     let apiKey = "";
     let model = GEMINI_MODEL_IDS[0];
     let systemPrompt = "";
@@ -112,6 +127,11 @@
     let messages = [];
     let chatContainer;
     let importFileInput;
+    let pendingImage = null; // { base64: string, mimeType: string, name: string }
+    let showMemoryPanel = false;
+    let memories = [];
+    let showSettings = false;
+    let showSessions = false;
 
     function createSessionId() {
         return `s_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -135,6 +155,66 @@
             maxTokens: Number(maxTokens),
             reasoningEffort,
         };
+    }
+
+    function handleImageSelect(event) {
+        const file = event.target.files?.[0];
+        if (!file) return;
+        if (!file.type.startsWith("image/")) {
+            addSystemMessage("只支援圖片檔案。");
+            return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+            const base64 = reader.result.split(",")[1];
+            pendingImage = { base64, mimeType: file.type, name: file.name };
+        };
+        reader.readAsDataURL(file);
+    }
+
+    function clearPendingImage() {
+        pendingImage = null;
+    }
+
+    async function loadMemories() {
+        try {
+            memories = await getAllMemories();
+        } catch { memories = []; }
+    }
+
+    async function removeMemory(id) {
+        await deleteMemory(id);
+        await loadMemories();
+    }
+
+    async function endSessionAndSaveMemory() {
+        if (messages.length < 2) {
+            addSystemMessage("對話太短，無需儲存記憶。");
+            return;
+        }
+        const summarizePrompt = buildSummarizationPrompt(messages);
+        try {
+            const res = await fetch(`${GATEWAY_URL}/api/chat`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    apiKey: apiKey.trim(),
+                    provider,
+                    messages: [{ role: "user", content: summarizePrompt }],
+                    model: provider === "claude" ? "claude-haiku-4-5" : "gemini-2.5-flash-lite",
+                    temperature: 0.3,
+                    max_tokens: 512,
+                }),
+            });
+            const data = await res.json();
+            if (data.content) {
+                await saveMemory(data.content);
+                await loadMemories();
+                addSystemMessage("記憶已儲存。");
+            }
+        } catch {
+            addSystemMessage("記憶儲存失敗。");
+        }
     }
 
     function normalizeUsage(rawUsage) {
@@ -379,8 +459,9 @@
 
         try {
             const settings = JSON.parse(raw);
+            provider = settings.provider || "gemini";
             apiKey = settings.apiKey || "";
-            model = normalizeSavedModel(settings.model || GEMINI_MODEL_IDS[0]);
+            model = provider === "claude" ? (CLAUDE_MODEL_IDS.includes(settings.model) ? settings.model : CLAUDE_MODEL_IDS[0]) : normalizeSavedModel(settings.model || GEMINI_MODEL_IDS[0]);
             systemPrompt = settings.systemPrompt || "";
             temperature = Number.isFinite(settings.temperature)
                 ? settings.temperature
@@ -403,6 +484,7 @@
         localStorage.setItem(
             SETTINGS_KEY,
             JSON.stringify({
+                provider,
                 apiKey: apiKey.trim(),
                 model: model.trim() || GEMINI_MODEL_IDS[0],
                 systemPrompt: systemPrompt.trim(),
@@ -502,22 +584,29 @@
         schedulePersistSessions();
     }
 
-    function buildApiMessages() {
+    async function buildApiMessages() {
         const payloadMessages = messages
             .filter(
                 (message) =>
                     (message.role === "user" || message.role === "assistant") &&
-                    message.content.trim().length > 0,
+                    (typeof message.content === "string" ? message.content.trim().length > 0 : true),
             )
             .map((message) => ({
                 role: message.role,
                 content: message.content,
             }));
 
-        if (systemPrompt.trim()) {
+        // Inject memory into system prompt
+        let fullSystemPrompt = systemPrompt.trim();
+        try {
+            const memoryContext = await buildMemorySystemPrompt();
+            if (memoryContext) fullSystemPrompt += memoryContext;
+        } catch {}
+
+        if (fullSystemPrompt) {
             payloadMessages.unshift({
                 role: "system",
-                content: systemPrompt.trim(),
+                content: fullSystemPrompt,
             });
         }
 
@@ -531,7 +620,7 @@
         };
     }
 
-    function buildRequestPayload() {
+    async function buildRequestPayload() {
         const payload = {
             model: model.trim() || GEMINI_MODEL_IDS[0],
             temperature: Number(temperature),
@@ -541,7 +630,7 @@
             stream_options: {
                 include_usage: true,
             },
-            messages: buildApiMessages(),
+            messages: await buildApiMessages(),
         };
 
         if (reasoningEffort !== "default") {
@@ -567,7 +656,7 @@
         const response = await fetch(GEMINI_API_URL, {
             method: "POST",
             headers: buildGeminiHeaders(key),
-            body: JSON.stringify(buildRequestPayload()),
+            body: JSON.stringify(await buildRequestPayload()),
             signal: currentAbortController.signal,
         });
 
@@ -675,32 +764,76 @@
             requestConfig: createRequestConfigSnapshot(),
             usage: null,
             finishReason: "",
+            toolCalls: null,
+            route: null,
         });
 
         try {
-            await streamAssistantReply(assistantMessageId);
+            const key = apiKey.trim();
+            if (!key) throw new Error("請先輸入 API Key。");
+
+            const apiMessages = await buildApiMessages();
+
+            // If there's a pending image, modify the last user message to include it
+            if (pendingImage) {
+                const lastMsg = apiMessages[apiMessages.length - 1];
+                if (lastMsg && lastMsg.role === "user") {
+                    lastMsg.content = [
+                        { type: "text", text: typeof lastMsg.content === "string" ? lastMsg.content : "" },
+                        {
+                            type: "image_url",
+                            image_url: { url: `data:${pendingImage.mimeType};base64,${pendingImage.base64}` },
+                        },
+                    ];
+                }
+                clearPendingImage();
+            }
+
+            currentAbortController = new AbortController();
+
+            const res = await fetch(`${GATEWAY_URL}/api/chat`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    apiKey: key,
+                    provider,
+                    messages: apiMessages,
+                    model: model.trim() || (provider === "claude" ? CLAUDE_MODEL_IDS[0] : GEMINI_MODEL_IDS[0]),
+                    temperature: Number(temperature),
+                    top_p: Number(topP),
+                    max_tokens: Number(maxTokens),
+                    reasoning_effort: reasoningEffort !== "default" ? reasoningEffort : undefined,
+                }),
+                signal: currentAbortController.signal,
+            });
+
+            if (!res.ok) {
+                const errText = await res.text();
+                throw new Error(`Gateway 錯誤 (${res.status}): ${errText}`);
+            }
+
+            const data = await res.json();
+
+            updateMessageContent(assistantMessageId, data.content || "（無回應）");
+            updateMessageMeta(assistantMessageId, {
+                usage: normalizeUsage(data.usage),
+                toolCalls: data.tool_calls || null,
+                route: data.route || null,
+                finishReason: "stop",
+            });
         } catch (error) {
             if (isAbortError(error)) {
-                const partial = messages.find(
-                    (message) => message.id === assistantMessageId,
-                );
+                const partial = messages.find((m) => m.id === assistantMessageId);
                 if (!partial?.content.trim()) {
-                    messages = messages.filter(
-                        (message) => message.id !== assistantMessageId,
-                    );
+                    messages = messages.filter((m) => m.id !== assistantMessageId);
                     syncActiveSession();
                 }
                 addSystemMessage("已停止生成。");
                 return;
             }
-
-            messages = messages.filter(
-                (message) => message.id !== assistantMessageId,
-            );
+            messages = messages.filter((m) => m.id !== assistantMessageId);
             syncActiveSession();
-            addSystemMessage(
-                error instanceof Error ? error.message : "未知錯誤",
-            );
+            addSystemMessage(error instanceof Error ? error.message : "未知錯誤");
         } finally {
             currentAbortController = null;
             loading = false;
@@ -713,7 +846,11 @@
         const text = userInput.trim();
         if (!text || loading) return;
 
-        addMessage("user", text);
+        if (pendingImage) {
+            addMessage("user", text, { imagePreview: `data:${pendingImage.mimeType};base64,${pendingImage.base64}` });
+        } else {
+            addMessage("user", text);
+        }
         userInput = "";
         await requestAssistantReply();
     }
@@ -1046,9 +1183,46 @@
         }
     }
 
+    function friendlyModelName(modelId) {
+        const names = {
+            "gemini-2.5-flash": "Gemini 2.5 Flash",
+            "gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
+            "gemini-3-flash-preview": "Gemini 3 Flash",
+            "gemini-3.1-flash-lite": "Gemini 3.1 Flash Lite",
+            "claude-sonnet-4-6": "Claude Sonnet 4.6",
+            "claude-haiku-4-5": "Claude Haiku 4.5",
+            "claude-opus-4-6": "Claude Opus 4.6",
+            "gpt-4o-mini": "GPT-4o Mini",
+        };
+        return names[modelId] || modelId;
+    }
+
+    function renderLatex(html) {
+        // Block math: $$...$$ or \[...\]
+        html = html.replace(/\$\$([\s\S]*?)\$\$/g, (_, tex) => {
+            try { return katex.renderToString(tex.trim(), { displayMode: true, throwOnError: false }); }
+            catch { return `<code>${tex}</code>`; }
+        });
+        html = html.replace(/\\\[([\s\S]*?)\\\]/g, (_, tex) => {
+            try { return katex.renderToString(tex.trim(), { displayMode: true, throwOnError: false }); }
+            catch { return `<code>${tex}</code>`; }
+        });
+        // Inline math: $...$ (but not $$) or \(...\)
+        html = html.replace(/(?<!\$)\$(?!\$)(.+?)(?<!\$)\$(?!\$)/g, (_, tex) => {
+            try { return katex.renderToString(tex.trim(), { displayMode: false, throwOnError: false }); }
+            catch { return `<code>${tex}</code>`; }
+        });
+        html = html.replace(/\\\((.+?)\\\)/g, (_, tex) => {
+            try { return katex.renderToString(tex.trim(), { displayMode: false, throwOnError: false }); }
+            catch { return `<code>${tex}</code>`; }
+        });
+        return html;
+    }
+
     function renderMarkdown(content) {
         const rawHtml = marked.parse(content || "");
-        return DOMPurify.sanitize(rawHtml);
+        const withLatex = renderLatex(rawHtml);
+        return DOMPurify.sanitize(withLatex, { ADD_TAGS: ["span", "math", "semantics", "mrow", "mi", "mo", "mn", "msup", "msub", "mfrac", "munderover", "annotation"], ADD_ATTR: ["class", "style", "aria-hidden", "encoding"] });
     }
 
     onMount(() => {
@@ -1068,38 +1242,28 @@
     loadSessions();
     loadSettings();
     normalizeModelSelection();
+    loadMemories();
 </script>
 
 <div class="bg-shape bg-shape-a"></div>
 <div class="bg-shape bg-shape-b"></div>
 
-<main class="app-shell">
-    <section class="settings-panel">
-        <div class="panel-badge">OwnGPT Workspace</div>
-        <h1>Make Your Own ChatGPT</h1>
-        <p class="subtitle">Gemini only，支援 Markdown、System Prompt 與進階生成參數。</p>
+<input
+    class="visually-hidden"
+    type="file"
+    accept="application/json,.json"
+    bind:this={importFileInput}
+    on:change={handleImportConversation}
+/>
 
-        <div class="summary-strip">
-            <div class="summary-card">
-                <span class="summary-label">Active model</span>
-                <strong>{model}</strong>
-            </div>
-            <div class="summary-card">
-                <span class="summary-label">Sessions</span>
-                <strong>{sessions.length}</strong>
-            </div>
+<!-- Sessions slide-over drawer -->
+{#if showSessions}
+    <div class="overlay" on:click={() => showSessions = false} role="presentation"></div>
+    <aside class="sessions-drawer">
+        <div class="drawer-header">
+            <h2>會話</h2>
+            <button class="ghost mini" on:click={createNewSession} disabled={loading}>+ 新會話</button>
         </div>
-
-        <div class="session-head">
-            <span class="field-title">會話</span>
-            <button
-                class="ghost mini"
-                type="button"
-                on:click={createNewSession}
-                disabled={loading}>+ 新會話</button
-            >
-        </div>
-
         <div class="session-list">
             {#each sessions as session}
                 <div
@@ -1108,7 +1272,7 @@
                     <button
                         class="session-switch"
                         type="button"
-                        on:click={() => switchSession(session.id)}
+                        on:click={() => { switchSession(session.id); showSessions = false; }}
                         disabled={loading}
                         title={session.title}
                     >
@@ -1126,303 +1290,390 @@
                 </div>
             {/each}
         </div>
+        <div class="drawer-footer">
+            <button class="ghost mini" on:click={openImportDialog}>匯入</button>
+            <button class="ghost mini" on:click={exportConversationJson}>匯出 JSON</button>
+        </div>
+    </aside>
+{/if}
 
-        <label for="apiKey">API Key</label>
-        <input
-            id="apiKey"
-            type="password"
-            bind:value={apiKey}
-            placeholder={GEMINI_API_KEY_HINT}
-            autocomplete="off"
-        />
+<!-- Settings bottom sheet -->
+{#if showSettings}
+    <div class="overlay" on:click={() => showSettings = false} role="presentation"></div>
+    <div class="settings-sheet">
+        <div class="sheet-handle"></div>
+        <div class="sheet-header">
+            <h2>設定</h2>
+            <button class="ghost mini" on:click={() => showSettings = false}>完成</button>
+        </div>
+        <div class="sheet-body">
+            <label for="provider">Provider</label>
+            <select id="provider" bind:value={provider} on:change={() => { model = provider === "claude" ? CLAUDE_MODEL_IDS[0] : GEMINI_MODEL_IDS[0]; }}>
+                {#each PROVIDERS as p}
+                    <option value={p.id}>{p.label}</option>
+                {/each}
+            </select>
 
-        <label for="systemPrompt">System Prompt</label>
-        <textarea
-            id="systemPrompt"
-            rows="5"
-            bind:value={systemPrompt}
-            placeholder="例如：你是一位資深前端工程師，回答時先給結論，再補步驟。"
-        ></textarea>
+            <label for="apiKey">API Key</label>
+            <input
+                id="apiKey"
+                type="password"
+                bind:value={apiKey}
+                placeholder={PROVIDERS.find(p => p.id === provider)?.hint || "API Key"}
+                autocomplete="off"
+            />
 
-        <label for="model">Model</label>
-        <select id="model" bind:value={model}>
-            {#each GEMINI_MODELS as modelOption}
-                <option value={modelOption.id}>{modelOption.label}</option>
-            {/each}
-        </select>
-
-        <div class="parameter-grid">
-            <div class="parameter-card span-2">
-                <div class="temperature-row">
-                    <label for="temperature">Temperature</label>
-                    <span class="temperature-value"
-                        >{Number(temperature).toFixed(1)}</span
-                    >
-                </div>
-                <input
-                    id="temperature"
-                    type="range"
-                    min="0"
-                    max="2"
-                    step="0.1"
-                    bind:value={temperature}
-                />
-            </div>
-
-            <div class="parameter-card">
-                <div class="temperature-row">
-                    <label for="topP">Top P</label>
-                    <span class="temperature-value"
-                        >{Number(topP).toFixed(2)}</span
-                    >
-                </div>
-                <input
-                    id="topP"
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.05"
-                    bind:value={topP}
-                />
-            </div>
-
-            <div class="parameter-card">
-                <label for="maxTokens">Max Tokens</label>
-                <input
-                    id="maxTokens"
-                    type="number"
-                    min="128"
-                    max="8192"
-                    step="128"
-                    bind:value={maxTokens}
-                />
-            </div>
-
-            <div class="parameter-card span-2">
-                <label for="reasoningEffort">Reasoning Effort</label>
-                <select id="reasoningEffort" bind:value={reasoningEffort}>
-                    {#each REASONING_OPTIONS as option}
-                        <option value={option}>{option}</option>
+            <label for="model">Model</label>
+            <select id="model" bind:value={model}>
+                {#if provider === "claude"}
+                    {#each CLAUDE_MODELS as modelOption}
+                        <option value={modelOption.id}>{modelOption.label}</option>
                     {/each}
-                </select>
-            </div>
-        </div>
+                {:else}
+                    {#each GEMINI_MODELS as modelOption}
+                        <option value={modelOption.id}>{modelOption.label}</option>
+                    {/each}
+                {/if}
+            </select>
 
-        <div class="button-row">
-            <button class="secondary" type="button" on:click={saveSettings}
-                >儲存設定</button
-            >
-            <button class="ghost" type="button" on:click={regenerateLastReply}
-                disabled={loading}>重新生成</button
-            >
-        </div>
+            <label for="systemPrompt">System Prompt</label>
+            <textarea
+                id="systemPrompt"
+                rows="4"
+                bind:value={systemPrompt}
+                placeholder="例如：你是一位資深前端工程師，回答時先給結論，再補步驟。"
+            ></textarea>
 
-        <div class="button-row">
-            <button class="ghost" type="button" on:click={exportConversation}
-                >匯出 Markdown</button
-            >
-            <button class="ghost" type="button" on:click={exportConversationJson}
-                >匯出 JSON</button
-            >
-        </div>
-
-        <div class="button-row">
-            <button class="ghost" type="button" on:click={openImportDialog}
-                >匯入對話</button
-            >
-            <button class="ghost" type="button" on:click={clearConversation}
-                >清空對話</button
-            >
-        </div>
-
-        <input
-            class="visually-hidden"
-            type="file"
-            accept="application/json,.json"
-            bind:this={importFileInput}
-            on:change={handleImportConversation}
-        />
-    </section>
-
-    <section class="chat-panel">
-        <div class="chat-header">
-            <div class="chat-header-main">
-                <div class="panel-badge panel-badge-light">Live conversation</div>
-                <h2>{deriveSessionTitle(messages)}</h2>
-            </div>
-            <div class="chat-header-side">
-                <div class="chat-search">
-                    <input
-                        class="search-input"
-                        type="search"
-                        bind:value={sessionSearchQuery}
-                        placeholder="搜尋目前會話關鍵字"
-                        on:input={() => runSessionSearch(true)}
-                    />
-                    <div class="search-actions">
-                        <span class="search-meta">{getSearchResultLabel()}</span>
-                        <button
-                            class="ghost mini"
-                            type="button"
-                            on:click={() => jumpSearchResult(-1)}
-                            disabled={getMatchingMessageIds().length === 0}
+            <div class="parameter-grid">
+                <div class="parameter-card span-2">
+                    <div class="temperature-row">
+                        <label for="temperature">Temperature</label>
+                        <span class="temperature-value"
+                            >{Number(temperature).toFixed(1)}</span
                         >
-                            上一筆
-                        </button>
-                        <button
-                            class="ghost mini"
-                            type="button"
-                            on:click={() => jumpSearchResult(1)}
-                            disabled={getMatchingMessageIds().length === 0}
-                        >
-                            下一筆
-                        </button>
-                        <button
-                            class="ghost mini"
-                            type="button"
-                            on:click={clearSessionSearch}
-                            disabled={!sessionSearchQuery.trim()}
-                        >
-                            清除
-                        </button>
                     </div>
+                    <input
+                        id="temperature"
+                        type="range"
+                        min="0"
+                        max="2"
+                        step="0.1"
+                        bind:value={temperature}
+                    />
                 </div>
-                <div class="chat-header-meta">
-                    <span>{messages.length} messages</span>
-                    <span>{loading ? "Streaming" : "Ready"}</span>
+
+                <div class="parameter-card">
+                    <div class="temperature-row">
+                        <label for="topP">Top P</label>
+                        <span class="temperature-value"
+                            >{Number(topP).toFixed(2)}</span
+                        >
+                    </div>
+                    <input
+                        id="topP"
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.05"
+                        bind:value={topP}
+                    />
+                </div>
+
+                <div class="parameter-card">
+                    <label for="maxTokens">Max Tokens</label>
+                    <input
+                        id="maxTokens"
+                        type="number"
+                        min="128"
+                        max="8192"
+                        step="128"
+                        bind:value={maxTokens}
+                    />
+                </div>
+
+                <div class="parameter-card span-2">
+                    <label for="reasoningEffort">Reasoning Effort</label>
+                    <select id="reasoningEffort" bind:value={reasoningEffort}>
+                        {#each REASONING_OPTIONS as option}
+                            <option value={option}>{option}</option>
+                        {/each}
+                    </select>
                 </div>
             </div>
-        </div>
 
-        <div class="chat-messages" bind:this={chatContainer}>
-            {#if messages.length === 0}
-                <div class="empty-state">
-                    <div class="empty-state-badge">New conversation</div>
-                    <h3>從這裡開始新的對話</h3>
-                    <p>先在左側設定 API Key、System Prompt 與模型參數，然後直接輸入問題。</p>
-                </div>
-            {/if}
-
-            {#each messages as message}
-                <div
-                    class={`message ${message.role} ${messageMatchesSearch(message) ? "search-hit" : ""} ${getMatchingMessageIds()[activeSearchIndex] === message.id ? "search-hit-active" : ""}`}
-                    data-message-id={message.id}
+            <div class="button-row">
+                <button class="secondary" type="button" on:click={() => { saveSettings(); showSettings = false; }}
+                    >儲存設定</button
                 >
-                    <div class="message-toolbar">
-                        <span class="message-role">{message.role}</span>
-                        <div class="message-actions">
-                            {#if message.role === "user"}
-                                <button
-                                    class="message-copy"
-                                    type="button"
-                                    on:click={() => startEditingMessage(message)}
-                                    disabled={loading}
-                                >
-                                    編輯
-                                </button>
-                            {/if}
+                <button class="ghost" type="button" on:click={regenerateLastReply}
+                    disabled={loading}>重新生成</button
+                >
+            </div>
+
+            <div class="button-row">
+                <button class="ghost" type="button" on:click={exportConversation}
+                    >匯出 Markdown</button
+                >
+                <button class="ghost" type="button" on:click={clearConversation}
+                    >清空對話</button
+                >
+            </div>
+        </div>
+    </div>
+{/if}
+
+<main class="app-shell-ios">
+    <!-- Top navigation bar -->
+    <nav class="top-nav">
+        <button class="nav-btn" on:click={() => showSessions = !showSessions} aria-label="會話列表">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div class="nav-center">
+            <span class="nav-title">{deriveSessionTitle(messages)}</span>
+            <span class="nav-model">{provider === 'claude' ? 'Claude' : 'Gemini'} · {friendlyModelName(model)}</span>
+        </div>
+        <button class="nav-btn" on:click={() => showSettings = !showSettings} aria-label="設定">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 15a3 3 0 100-6 3 3 0 000 6z"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
+        </button>
+    </nav>
+
+    <!-- Search bar -->
+    <div class="chat-search-bar">
+        <input
+            class="search-input"
+            type="search"
+            bind:value={sessionSearchQuery}
+            placeholder="搜尋目前會話關鍵字"
+            on:input={() => runSessionSearch(true)}
+        />
+        <div class="search-actions">
+            <span class="search-meta">{getSearchResultLabel()}</span>
+            <button
+                class="ghost mini"
+                type="button"
+                on:click={() => jumpSearchResult(-1)}
+                disabled={getMatchingMessageIds().length === 0}
+            >
+                上一筆
+            </button>
+            <button
+                class="ghost mini"
+                type="button"
+                on:click={() => jumpSearchResult(1)}
+                disabled={getMatchingMessageIds().length === 0}
+            >
+                下一筆
+            </button>
+            <button
+                class="ghost mini"
+                type="button"
+                on:click={clearSessionSearch}
+                disabled={!sessionSearchQuery.trim()}
+            >
+                清除
+            </button>
+        </div>
+    </div>
+
+    <!-- Chat messages (full width) -->
+    <div class="chat-messages" bind:this={chatContainer}>
+        {#if messages.length === 0}
+            <div class="empty-state">
+                <div class="empty-state-badge">New conversation</div>
+                <h3>從這裡開始新的對話</h3>
+                <p>點右上角齒輪設定 API Key 與模型參數，然後直接輸入問題。</p>
+            </div>
+        {/if}
+
+        {#each messages as message}
+            <div
+                class={`message ${message.role} ${messageMatchesSearch(message) ? "search-hit" : ""} ${getMatchingMessageIds()[activeSearchIndex] === message.id ? "search-hit-active" : ""}`}
+                data-message-id={message.id}
+            >
+                <div class="message-toolbar">
+                    <span class="message-role">{message.role}</span>
+                    <div class="message-actions">
+                        {#if message.role === "user"}
                             <button
                                 class="message-copy"
                                 type="button"
-                                on:click={() => copyMessage(message.content)}
+                                on:click={() => startEditingMessage(message)}
+                                disabled={loading}
                             >
-                                複製
+                                編輯
+                            </button>
+                        {/if}
+                        <button
+                            class="message-copy"
+                            type="button"
+                            on:click={() => copyMessage(message.content)}
+                        >
+                            複製
+                        </button>
+                    </div>
+                </div>
+
+                {#if editingMessageId === message.id}
+                    <div class="edit-composer">
+                        <textarea rows="5" bind:value={editingDraft}></textarea>
+                        <div class="edit-actions">
+                            <button
+                                class="secondary"
+                                type="button"
+                                on:click={() => saveEditedMessageAndResend(message.id)}
+                                disabled={loading || !editingDraft.trim()}
+                            >
+                                儲存並重送
+                            </button>
+                            <button
+                                class="ghost"
+                                type="button"
+                                on:click={cancelEditingMessage}
+                                disabled={loading}
+                            >
+                                取消
                             </button>
                         </div>
                     </div>
-
-                    {#if editingMessageId === message.id}
-                        <div class="edit-composer">
-                            <textarea rows="5" bind:value={editingDraft}></textarea>
-                            <div class="edit-actions">
-                                <button
-                                    class="secondary"
-                                    type="button"
-                                    on:click={() => saveEditedMessageAndResend(message.id)}
-                                    disabled={loading || !editingDraft.trim()}
-                                >
-                                    儲存並重送
-                                </button>
-                                <button
-                                    class="ghost"
-                                    type="button"
-                                    on:click={cancelEditingMessage}
-                                    disabled={loading}
-                                >
-                                    取消
-                                </button>
-                            </div>
+                {:else if message.role === "assistant"}
+                    <div class="message-markdown">
+                        {@html renderMarkdown(message.content)}
+                    </div>
+                    {#if message.toolCalls && message.toolCalls.length > 0}
+                        <div class="tool-calls">
+                            {#each message.toolCalls as tc}
+                                <details class="tool-call-card">
+                                    <summary class="tool-call-header">
+                                        <span class="tool-icon">🔧</span> Called: {tc.name}({Object.keys(tc.args).length > 0 ? JSON.stringify(tc.args).slice(0, 60) + (JSON.stringify(tc.args).length > 60 ? '...' : '') : ''})
+                                    </summary>
+                                    <pre class="tool-call-result">{typeof tc.result === 'string' ? tc.result.slice(0, 500) : JSON.stringify(tc.result, null, 2).slice(0, 500)}</pre>
+                                </details>
+                            {/each}
                         </div>
-                    {:else if message.role === "assistant"}
-                        <div class="message-markdown">
-                            {@html renderMarkdown(message.content)}
-                        </div>
-                        {#if message.requestConfig || message.usage}
-                            <div class="message-stats">
-                                {#if message.requestConfig}
-                                    <span class="stat-chip"
-                                        >{message.requestConfig.model}</span
-                                    >
-                                    <span class="stat-chip"
-                                        >T {message.requestConfig.temperature}</span
-                                    >
-                                    <span class="stat-chip"
-                                        >Top P {message.requestConfig.topP}</span
-                                    >
-                                    <span class="stat-chip"
-                                        >Max {message.requestConfig.maxTokens}</span
-                                    >
-                                    <span class="stat-chip"
-                                        >Think {message.requestConfig.reasoningEffort}</span
-                                    >
-                                {/if}
-                                {#if message.usage}
-                                    <span class="stat-chip usage-chip"
-                                        >Prompt {message.usage.promptTokens}</span
-                                    >
-                                    <span class="stat-chip usage-chip"
-                                        >Completion {message.usage.completionTokens}</span
-                                    >
-                                    <span class="stat-chip usage-chip"
-                                        >Total {message.usage.totalTokens}</span
-                                    >
-                                {/if}
-                                {#if message.finishReason}
-                                    <span class="stat-chip"
-                                        >Finish {message.finishReason}</span
-                                    >
-                                {/if}
-                            </div>
-                        {/if}
-                    {:else if message.role === "system"}
-                        <div class="message-markdown system-markdown">
-                            {@html renderMarkdown(message.content)}
-                        </div>
-                    {:else}
-                        <div class="message-plain">{message.content}</div>
                     {/if}
-                </div>
-            {/each}
-        </div>
+                    {#if message.route}
+                        <div class="routing-badge">
+                            🧭 Routed to: {friendlyModelName(message.route.model)} — {message.route.rationale}
+                        </div>
+                    {/if}
+                    {#if message.requestConfig || message.usage}
+                        <div class="message-stats">
+                            {#if message.requestConfig}
+                                <span class="stat-chip"
+                                    >{message.requestConfig.model}</span
+                                >
+                                <span class="stat-chip"
+                                    >T {message.requestConfig.temperature}</span
+                                >
+                                <span class="stat-chip"
+                                    >Top P {message.requestConfig.topP}</span
+                                >
+                                <span class="stat-chip"
+                                    >Max {message.requestConfig.maxTokens}</span
+                                >
+                                <span class="stat-chip"
+                                    >Think {message.requestConfig.reasoningEffort}</span
+                                >
+                            {/if}
+                            {#if message.usage}
+                                <span class="stat-chip usage-chip"
+                                    >Prompt {message.usage.promptTokens}</span
+                                >
+                                <span class="stat-chip usage-chip"
+                                    >Completion {message.usage.completionTokens}</span
+                                >
+                                <span class="stat-chip usage-chip"
+                                    >Total {message.usage.totalTokens}</span
+                                >
+                            {/if}
+                            {#if message.finishReason}
+                                <span class="stat-chip"
+                                    >Finish {message.finishReason}</span
+                                >
+                            {/if}
+                        </div>
+                    {/if}
+                {:else if message.role === "system"}
+                    <div class="message-markdown system-markdown">
+                        {@html renderMarkdown(message.content)}
+                    </div>
+                {:else}
+                    {#if message.imagePreview}
+                        <img class="message-image-preview" src={message.imagePreview} alt="uploaded" />
+                    {/if}
+                    <div class="message-plain">{message.content}</div>
+                {/if}
+            </div>
+        {/each}
+    </div>
 
-        <form class="chat-input-row" on:submit={handleSubmit}>
-            <input
-                type="text"
-                bind:value={userInput}
-                placeholder="輸入你的問題..."
-                required
-            />
-            <button id="sendBtn" type="submit" disabled={loading}>
-                {loading ? "思考中..." : "送出"}
+    <!-- Chat input -->
+    <form class="chat-input-row" on:submit={handleSubmit}>
+        <label class="image-upload-btn" title="上傳圖片">
+            📎
+            <input type="file" accept="image/*" class="visually-hidden" on:change={handleImageSelect} />
+        </label>
+        {#if pendingImage}
+            <button type="button" class="pending-image-badge" on:click={clearPendingImage} title="點擊移除">
+                🖼 {pendingImage.name}  ×
             </button>
-            <button
-                class="ghost"
-                type="button"
-                on:click={stopGeneration}
-                disabled={!loading}
-            >
-                停止
-            </button>
-        </form>
-    </section>
+        {/if}
+        <input
+            type="text"
+            bind:value={userInput}
+            placeholder={pendingImage ? "描述這張圖片..." : "輸入你的問題..."}
+            required
+        />
+        <button id="sendBtn" type="submit" disabled={loading}>
+            {loading ? "思考中..." : "送出"}
+        </button>
+        <button
+            class="ghost"
+            type="button"
+            on:click={stopGeneration}
+            disabled={!loading}
+        >
+            停止
+        </button>
+        <button
+            class="ghost"
+            type="button"
+            on:click={endSessionAndSaveMemory}
+            disabled={loading}
+            title="結束會話並儲存記憶"
+        >
+            💾 存記憶
+        </button>
+        <button
+            class="ghost"
+            type="button"
+            on:click={() => { showMemoryPanel = !showMemoryPanel; loadMemories(); }}
+            title="查看記憶"
+        >
+            🧠
+        </button>
+    </form>
+
+    <!-- Memory panel -->
+    {#if showMemoryPanel}
+        <div class="memory-panel">
+            <div class="memory-panel-header">
+                <h3>長期記憶</h3>
+                <button class="ghost mini" type="button" on:click={() => showMemoryPanel = false}>關閉</button>
+            </div>
+            {#if memories.length === 0}
+                <p class="memory-empty">尚無記憶。結束會話時會自動摘要並儲存。</p>
+            {:else}
+                {#each memories as mem}
+                    <div class="memory-item">
+                        <div class="memory-content">{mem.summary}</div>
+                        <div class="memory-meta">
+                            <span>{new Date(mem.timestamp).toLocaleDateString("zh-TW")}</span>
+                            <button class="ghost mini" type="button" on:click={() => removeMemory(mem.id)}>刪除</button>
+                        </div>
+                    </div>
+                {/each}
+            {/if}
+        </div>
+    {/if}
 </main>

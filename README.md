@@ -1,37 +1,66 @@
-# Make Your Own ChatGPT (Svelte)
+# ownGPT v2 — My Very Powerful Chatbot
 
-## 功能
-- 可自行輸入 API Key
-- 可選 Provider（OpenAI / GitHub Models / Gemini）
-- Model 改為選單
-- 可調整 Temperature (0 ~ 2)
-- 串流回覆（逐字輸出）
-- 可新增、切換、刪除會話
-- 本機儲存設定（localStorage）
+Self-hosted AI chatbot with real tool execution, image understanding, long-term memory, and auto model routing.
 
-## 啟動方式
-1. 安裝依賴
+## Features
 
-	npm install
+- **Tool Use**: 6 tools (read/write files, E3 assignments, web search, calculator, time) via Gemini function calling
+- **Multimodal**: Upload images for analysis via Gemini Vision
+- **Long-term Memory**: Cross-session memory stored in IndexedDB, auto-summarized
+- **Auto Routing**: Query classifier picks the best model (Flash Lite / Flash / GPT-4o-mini)
+- **E3 Integration**: Query real NYCU E3 assignment data
+- **Open Source**: Self-hosted, bring your own API keys
 
-2. 啟動開發模式
+## Quick Start
 
-	npm run dev
+```bash
+# Install dependencies
+bun install
 
-3. 依終端提示打開本機網址（通常是 http://localhost:5173）
+# Start the gateway server (Terminal 1)
+cd server && bun run index.ts
 
-## 打包
-npm run build
+# Start the frontend (Terminal 2)
+bun run dev
+```
 
-## 注意事項
-- API Key 會儲存在你本機瀏覽器 localStorage。
-- 此專案是前端直連 API，請避免在公用電腦使用。
+Open http://localhost:5173, enter your Gemini API Key, and start chatting.
 
-## 要不要改用 IndexedDB？
-- 目前階段（只存設定值：provider、apiKey、model、temperature）不建議改。
-- localStorage 優點是簡單、同步讀取、程式碼少，這個場景已足夠。
-- IndexedDB 比較適合以下情況：
-	1. 要儲存大量聊天紀錄（例如數百則以上）
-	2. 需要全文搜尋、分頁、標籤等資料查詢
-	3. 需要離線快取大量資料
-- 建議：現況先維持 localStorage；若你下一步要做聊天歷史管理，再升級 IndexedDB 會更有價值。
+## Environment Variables (optional)
+
+| Variable | Description |
+|----------|-------------|
+| `BRAVE_API_KEY` | Brave Search API key for web search tool |
+| `GITHUB_TOKEN` | GitHub personal access token for GPT-4o-mini routing |
+| `WORKSPACE_DIR` | Custom workspace directory (default: `~/ownGPT-workspace`) |
+| `E3_CLI_PATH` | Path to E3 CLI (default: auto-detected) |
+
+## Architecture
+
+```
+Browser (Svelte 5)          Bun Server (:3131)          External
+┌──────────────┐          ┌──────────────────┐      ┌──────────┐
+│ Chat UI      │  POST    │ Gateway          │      │ Gemini   │
+│ Tool Cards   │ ──────>  │ Tool Exec Loop   │ ───> │ API      │
+│ Image Upload │ /api/chat│ Auto Router      │      │ (vision +│
+│ Memory Panel │ <──────  │ Provider Switch  │      │ fn call) │
+│ Route Badge  │  JSON    │                  │      ├──────────┤
+└──────────────┘          │ Tools:           │      │ E3 CLI   │
+                          │  read/write_file │      │ Brave    │
+                          │  get_assignments │      │ GitHub   │
+                          │  search_web      │      │ Models   │
+                          │  calculate/time  │      └──────────┘
+                          └──────────────────┘
+```
+
+## Tech Stack
+
+- **Frontend**: Svelte 5, Vite, marked, DOMPurify, highlight.js
+- **Backend**: Bun, TypeScript
+- **AI**: Gemini API (OpenAI-compatible), GitHub Models (optional)
+- **Storage**: IndexedDB (memory), localStorage (settings/sessions)
+
+## Docs
+
+- `docs/system-intro.html` — One-page system introduction (print to PDF)
+- `docs/architecture.html` — Visual architecture diagram

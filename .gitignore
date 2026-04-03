@@ -3,3 +3,12 @@ dist/
 .codex/
 .DS_Store
 *.log
+.env
+*.webm
+docs/test-shots/
+docs/test-screenshot.png
+.claude/skills/
+.claude/settings.local.json
+bash.exe.stackdump
+__pycache__/
+*.pyc
